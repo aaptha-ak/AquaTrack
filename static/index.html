@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a74c9">
+<title>AquaTrack</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,Arial,sans-serif;background:#f2f6fa;color:#1d2b36}
+header{background:#0a74c9;color:#fff;padding:10px 14px;display:flex;justify-content:space-between;align-items:center}
+header h1{margin:0;font-size:20px}#who{font-size:13px}#who button{margin-left:8px}
+#tabs{display:flex;gap:6px;overflow-x:auto;background:#fff;padding:8px;border-bottom:1px solid #dde5ec;position:sticky;top:0;z-index:500}
+#tabs button{white-space:nowrap;background:#eef3f8;border:0;border-radius:18px;padding:8px 14px;font-size:14px}
+#tabs button.on{background:#0a74c9;color:#fff}
+#mapView{display:block}#map{height:calc(100vh - 150px);min-height:340px}
+#bar{display:flex;gap:8px;padding:8px;background:#fff;flex-wrap:wrap;align-items:center;font-size:13px}
+#view{display:none;max-width:760px;margin:0 auto;padding:14px}
+.card{background:#fff;border-radius:10px;padding:12px;margin:10px 0;box-shadow:0 1px 4px #0001;display:flex;gap:12px}
+.card img{width:90px;height:90px;object-fit:cover;border-radius:8px}.card>div{flex:1;min-width:0}
+.chip{display:inline-block;padding:2px 9px;border-radius:12px;font-size:12px;color:#fff;margin-left:4px;background:#789}
+input,select,textarea,button{font:inherit;padding:9px;border:1px solid #c8d3dd;border-radius:8px;max-width:100%}
+textarea,input[type=text],input[type=email],input[type=password],input[type=number],input[type=tel],input[type=datetime-local]{width:100%;margin:4px 0 10px}
+button{background:#0a74c9;color:#fff;border:0;cursor:pointer}button.sec{background:#e3ebf3;color:#1d2b36}button.red{background:#c0392b}
+.form{background:#fff;padding:16px;border-radius:10px;box-shadow:0 1px 4px #0001}
+#pick{height:240px;border-radius:8px;margin-bottom:10px}.err{color:#c0392b}.ok{color:#1e8449}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}.tile{background:#fff;border-radius:10px;padding:12px;text-align:center;box-shadow:0 1px 4px #0001}
+.tile b{display:block;font-size:24px}.bar{background:#0a74c9;height:14px;border-radius:7px;margin:3px 0}
+.pl{border:1px solid #dde5ec;border-radius:8px;padding:8px;margin:6px 0}small{color:#678}
+</style>
+</head>
+<body>
+<header><h1>💧 AquaTrack</h1><div id="who"></div></header>
+<div id="tabs"></div>
+
+<div id="mapView">
+  <div id="bar">
+    <select id="fcat"><option value="">All categories</option><option>Leakage</option><option>Contamination</option><option>Flooding</option><option>Shortage</option><option>Other</option></select>
+    <select id="fst"><option value="">All statuses</option><option>Reported</option><option>Verified</option><option>In Progress</option><option>Resolved</option></select>
+    <span id="cnt"></span><small>Live: refreshes every 20 s</small>
+  </div>
+  <div id="map"></div>
+</div>
+<div id="view"></div>
+
+<script>
+let TOKEN = localStorage.getItem('t'), USER = JSON.parse(localStorage.getItem('u') || 'null');
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const COL = {Reported:'#e67e22', Verified:'#2980b9', 'In Progress':'#8e44ad', Resolved:'#27ae60'};
+const chip = s => `<span class="chip" style="background:${COL[s]||'#789'}">${esc(s)}</span>`;
+const money = n => '₹' + Number(n).toFixed(2);
+const BLR = [12.9716, 77.5946];
+
+async function api(path, o = {}) {
+  const h = o.headers || {};
+  if (TOKEN) h.Authorization = 'Bearer ' + TOKEN;
+  if (o.json) { h['Content-Type'] = 'application/json'; o.body = JSON.stringify(o.json); }
+  const r = await fetch('/api' + path, {method: o.method || 'GET', headers: h, body: o.body});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.status === 401 && TOKEN) logout(true);
+    throw new Error(typeof d.detail === 'string' ? d.detail : 'Something went wrong');
+  }
+  return d;
+}
+
+/* ---------- shell ---------- */
+function shell() {
+  $('#who').innerHTML = USER ? `${esc(USER.name)} (${USER.role}) <button class="sec" onclick="logout()">Logout</button>` : '';
+  const t = [['map', '🗺 Map']];
+  if (!USER) t.push(['login', 'Login']);
+  else {
+    const r = USER.role;
+    if (r === 'citizen') t.push(['report', '➕ Report'], ['mine', 'My Reports'], ['bills', 'Bills']);
+    if (r === 'plumber') t.push(['jobs', '🔧 Jobs'], ['bills', 'Bills']);
+    if (r === 'authority' || r === 'admin') t.push(['manage', 'Manage'], ['dash', 'Dashboard'], ['jobsall', 'Bookings'], ['bills', 'Bills']);
+    if (r === 'admin') t.push(['users', 'Users']);
+  }
+  $('#tabs').innerHTML = t.map(([k, l]) => `<button data-k="${k}" onclick="go('${k}')">${l}</button>`).join('');
+}
+function logout(silent) {
+  TOKEN = null; USER = null; localStorage.removeItem('t'); localStorage.removeItem('u');
+  shell(); go('login'); if (!silent) return;
+}
+async function go(k) {
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
+  $('#mapView').style.display = k === 'map' ? 'block' : 'none';
+  $('#view').style.display = k === 'map' ? 'none' : 'block';
+  if (k === 'map') { initMap(); loadMap(); setTimeout(() => map.invalidateSize(), 60); return; }
+  $('#view').innerHTML = '<p>Loading…</p>';
+  try { await views[k](); } catch (e) { $('#view').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+/* ---------- public live map ---------- */
+let map, layer;
+function initMap() {
+  if (map) return;
+  map = L.map('map').setView(BLR, 12);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap'}).addTo(map);
+  layer = L.layerGroup().addTo(map);
+  $('#fcat').onchange = $('#fst').onchange = loadMap;
+  setInterval(() => { if ($('#mapView').style.display !== 'none') loadMap(); }, 20000);
+}
+async function loadMap() {
+  const p = new URLSearchParams();
+  if ($('#fcat').value) p.set('category', $('#fcat').value);
+  if ($('#fst').value) p.set('status', $('#fst').value);
+  const rs = await api('/reports?' + p);
+  layer.clearLayers();
+  rs.forEach(r => {
+    L.circleMarker([r.lat, r.lon], {radius: 9 + Math.min(r.dup_count, 6), color: '#fff', weight: 2, fillColor: COL[r.status], fillOpacity: .9})
+      .bindPopup(`<b>${esc(r.category)}</b> ${chip(r.status)}<br>${esc(r.description)}<br>${r.photo ? `<img src="${r.photo}" width="160"><br>` : ''}
+        <small>#${r.id} · ${esc(r.created.replace('T', ' '))}${r.dup_count ? ` · ${r.dup_count} similar report(s) merged` : ''}</small>`)
+      .addTo(layer);
+  });
+  $('#cnt').textContent = rs.length + ' issue(s)';
+}
+
+/* ---------- views ---------- */
+const views = {};
+
+views.login = async () => {
+  $('#view').innerHTML = `<div class="form"><h2>Login</h2>
+    <form onsubmit="doLogin(event)"><input id="le" type="email" placeholder="Email" required><input id="lp" type="password" placeholder="Password" required>
+    <button>Login</button> <button type="button" class="sec" onclick="views.register()">Create account</button></form><p id="msg" class="err"></p>
+    <small>Demo logins — Admin: admin@aquatrack.com / admin123 · Authority: authority@aquatrack.com / auth123 ·
+    Citizen: user@aquatrack.com / user123 · Plumber: ravi@aquatrack.com / plumber123</small></div>`;
+};
+views.register = () => {
+  $('#view').innerHTML = `<div class="form"><h2>Create account</h2><form onsubmit="doRegister(event)">
+    <select id="rr" onchange="$('#pf').style.display=this.value==='plumber'?'block':'none'"><option value="citizen">I am a citizen</option><option value="plumber">I am a plumber</option></select>
+    <input id="rn" type="text" placeholder="Full name" required><input id="re" type="email" placeholder="Email" required>
+    <input id="rph" type="tel" placeholder="Phone" required><input id="rp" type="password" placeholder="Password (min 6)" required>
+    <div id="pf" style="display:none"><input id="ra" type="text" placeholder="Service area (e.g. Yelahanka)"><input id="rrate" type="number" placeholder="Visit rate ₹" value="500">
+    <p><small>Tap your base location on the map:</small></p><div id="pick"></div></div>
+    <button>Sign up</button> <button type="button" class="sec" onclick="views.login()">Back to login</button></form><p id="msg" class="err"></p></div>`;
+  initPicker();
+};
+async function doLogin(e) {
+  e.preventDefault();
+  try { const d = await api('/login', {method: 'POST', json: {email: $('#le').value, password: $('#lp').value}}); afterAuth(d); }
+  catch (x) { $('#msg').textContent = x.message; }
+}
+async function doRegister(e) {
+  e.preventDefault();
+  const role = $('#rr').value, body = {role, name: $('#rn').value, email: $('#re').value, phone: $('#rph').value, password: $('#rp').value};
+  if (role === 'plumber') {
+    if (!pickLL) return $('#msg').textContent = 'Tap the map to set your base location';
+    Object.assign(body, {lat: pickLL.lat, lon: pickLL.lng, area: $('#ra').value, rate: parseFloat($('#rrate').value) || 500});
+  }
+  try { afterAuth(await api('/register', {method: 'POST', json: body})); } catch (x) { $('#msg').textContent = x.message; }
+}
+function afterAuth(d) {
+  TOKEN = d.token; USER = d.user; localStorage.setItem('t', TOKEN); localStorage.setItem('u', JSON.stringify(USER));
+  shell(); go({citizen: 'report', plumber: 'jobs', authority: 'manage', admin: 'dash'}[USER.role]);
+}
+
+/* location picker (tap map) */
+let picker, pickMarker, pickLL = null;
+function initPicker() {
+  pickLL = null; picker = null;
+  const el = $('#pick'); if (!el) return;
+  setTimeout(() => {
+    picker = L.map('pick').setView(BLR, 12);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap'}).addTo(picker);
+    picker.on('click', e => setPick(e.latlng));
+  }, 50);
+}
+function setPick(ll) {
+  pickLL = ll;
+  if (pickMarker) pickMarker.remove();
+  pickMarker = L.marker(ll).addTo(picker);
+  if ($('#coords')) $('#coords').textContent = `Selected: ${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}`;
+}
+function myLocation() {
+  if (!navigator.geolocation) return alert('GPS not available. Tap the map instead.');
+  navigator.geolocation.getCurrentPosition(
+    p => { const ll = L.latLng(p.coords.latitude, p.coords.longitude); picker.setView(ll, 16); setPick(ll); },
+    () => alert('Could not get GPS (browsers need HTTPS for this). Tap the map to choose the spot instead.'));
+}
+
+/* citizen: report */
+views.report = async () => {
+  $('#view').innerHTML = `<div class="form"><h2>Report a water problem</h2><form onsubmit="submitReport(event)">
+    <textarea id="desc" rows="3" placeholder="Describe the problem (e.g. pipe burst near the bus stop, water leaking onto the road)" required></textarea>
+    <label>Photo</label><input id="photo" type="file" accept="image/*" capture="environment" style="margin:4px 0 10px">
+    <p><button type="button" class="sec" onclick="myLocation()">📍 Use my GPS</button> <small id="coords">or tap the map to mark the spot</small></p>
+    <div id="pick"></div><button>Submit report</button></form><p id="msg"></p></div>`;
+  initPicker();
+};
+async function submitReport(e) {
+  e.preventDefault();
+  if (!pickLL) return $('#msg').innerHTML = '<span class="err">Please mark the location on the map.</span>';
+  const fd = new FormData();
+  fd.append('description', $('#desc').value); fd.append('lat', pickLL.lat); fd.append('lon', pickLL.lng);
+  if ($('#photo').files[0]) fd.append('photo', $('#photo').files[0]);
+  try {
+    const d = await api('/reports', {method: 'POST', body: fd});
+    alert(`Classified as: ${d.category}` + (d.merged ? `\nThis matches an existing report (#${d.master_id}), so yours was merged with it.` : '\nYour report is now live on the map.'));
+    go('mine');
+  } catch (x) { $('#msg').innerHTML = `<span class="err">${esc(x.message)}</span>`; }
+}
+
+views.mine = async () => {
+  const rs = await api('/reports/mine');
+  $('#view').innerHTML = '<h2>My reports</h2>' + (rs.map(r => {
+    const b = r.booking, canBook = r.status !== 'Resolved' && (!b || b.status === 'Declined');
+    return `<div class="card">${r.photo ? `<img src="${r.photo}">` : ''}<div>
+      <b>#${r.id} ${esc(r.category)}</b> ${chip(r.status)}${r.duplicate_of ? ` <span class="chip">merged into #${r.duplicate_of}</span>` : ''}
+      <p>${esc(r.description)}</p>
+      ${b ? `<p>🔧 <b>${esc(b.plumber_name)}</b> (${esc(b.plumber_phone)}) · ${esc(b.slot.replace('T', ' '))} · <b>${esc(b.status)}</b></p>` : ''}
+      ${b && b.done_photo ? `<p>Proof of work:</p><img src="${b.done_photo}" style="width:140px;height:auto">` : ''}
+      ${canBook ? `<button onclick="findPlumbers(${r.id},${r.lat},${r.lon})">Find nearby plumbers</button><div id="pl${r.id}"></div>` : ''}
+    </div></div>`;
+  }).join('') || '<p>No reports yet. Use the Report tab.</p>');
+};
+async function findPlumbers(rid, lat, lon) {
+  const ps = await api(`/plumbers/nearby?lat=${lat}&lon=${lon}`);
+  const min = new Date(Date.now() - new Date().getTimezoneOffset() * 60000 + 3600000).toISOString().slice(0, 16);
+  $('#pl' + rid).innerHTML = ps.map(p => `<div class="pl"><b>${esc(p.name)}</b> · ${p.distance_km} km · ${esc(p.area)} · ${money(p.rate)}<br>
+    <small>📞 ${esc(p.phone)}</small><br><input type="datetime-local" id="sl${rid}_${p.id}" min="${min}" style="margin:6px 0">
+    <button onclick="bookPlumber(${rid},${p.id})">Book slot</button></div>`).join('') || '<p>No plumbers available.</p>';
+}
+async function bookPlumber(rid, pid) {
+  const slot = $(`#sl${rid}_${pid}`).value;
+  if (!slot) return alert('Choose a date and time');
+  try { await api('/bookings', {method: 'POST', json: {report_id: rid, plumber_id: pid, slot}}); alert('Booking requested. The plumber will confirm.'); views.mine(); }
+  catch (x) { alert(x.message); }
+}
+
+/* plumber jobs */
+views.jobs = async () => {
+  const js = await api('/bookings');
+  $('#view').innerHTML = '<h2>My jobs</h2>' + (js.map(j => `<div class="card">${j.photo ? `<img src="${j.photo}">` : ''}<div>
+    <b>#${j.id} ${esc(j.category)}</b> <span class="chip">${esc(j.status)}</span>
+    <p>${esc(j.description)}</p><p>🕒 ${esc(j.slot.replace('T', ' '))}<br>👤 ${esc(j.customer_name)} · ${esc(j.customer_phone)}<br>
+    📍 <a target="_blank" href="https://www.google.com/maps?q=${j.lat},${j.lon}">Open in Maps</a></p>
+    ${j.status === 'Requested' ? `<button onclick="respond(${j.id},true)">Accept</button> <button class="red" onclick="respond(${j.id},false)">Decline</button>` : ''}
+    ${j.status === 'Accepted' ? `<form onsubmit="completeJob(event,${j.id})"><b>Mark as done</b>
+      <input type="number" step="0.01" min="0" id="lab${j.id}" placeholder="Labour ₹" required><input type="number" step="0.01" min="0" id="mat${j.id}" placeholder="Materials ₹" value="0">
+      <input type="text" id="nt${j.id}" placeholder="Work notes"><input type="file" id="ph${j.id}" accept="image/*" capture="environment" required style="margin-bottom:8px">
+      <button>Upload photo &amp; generate bill</button></form>` : ''}
+    ${j.bill_id ? `<a href="/bill/${j.bill_id}?token=${TOKEN}" target="_blank">View bill</a>` : ''}
+  </div></div>`).join('') || '<p>No jobs yet.</p>');
+};
+views.jobsall = async () => {
+  const js = await api('/bookings');
+  $('#view').innerHTML = '<h2>All bookings</h2>' + (js.map(j => `<div class="card"><div><b>#${j.id} ${esc(j.category)}</b> <span class="chip">${esc(j.status)}</span>
+    <p>${esc(j.description)}</p><small>${esc(j.customer_name)} → ${esc(j.plumber_name)} · ${esc(j.slot.replace('T', ' '))}</small>
+    ${j.done_photo ? `<p><img src="${j.done_photo}" style="width:120px;height:auto"></p>` : ''}</div></div>`).join('') || '<p>No bookings yet.</p>');
+};
+async function respond(id, accept) { try { await api(`/bookings/${id}/respond`, {method: 'POST', json: {accept}}); views.jobs(); } catch (x) { alert(x.message); } }
+async function completeJob(e, id) {
+  e.preventDefault();
+  const fd = new FormData();
+  fd.append('labour', $('#lab' + id).value); fd.append('materials', $('#mat' + id).value || 0);
+  fd.append('notes', $('#nt' + id).value); fd.append('photo', $('#ph' + id).files[0]);
+  try { await api(`/bookings/${id}/complete`, {method: 'POST', body: fd}); alert('Done! Bill generated and issue marked Resolved.'); views.jobs(); }
+  catch (x) { alert(x.message); }
+}
+
+/* bills */
+views.bills = async () => {
+  const bs = await api('/bills');
+  $('#view').innerHTML = '<h2>Bills</h2>' + (bs.map(b => `<div class="card"><div><b>Bill #${b.id}</b> · Report #${b.report_id}
+    <span class="chip" style="background:${b.paid ? '#27ae60' : '#c0392b'}">${b.paid ? 'PAID' : 'UNPAID'}</span>
+    <p>${esc(b.customer_name)} ↔ ${esc(b.plumber_name)}<br>Labour ${money(b.labour)} + Materials ${money(b.materials)} + GST ${money(b.gst)} = <b>${money(b.total)}</b></p>
+    <a href="/bill/${b.id}?token=${TOKEN}" target="_blank">View / print</a>
+    ${USER.role === 'citizen' && !b.paid ? `<p><select id="pm${b.id}"><option>UPI</option><option>Card</option><option>Cash</option></select> <button onclick="payBill(${b.id})">Pay ${money(b.total)}</button></p>` : ''}
+  </div></div>`).join('') || '<p>No bills yet.</p>');
+};
+async function payBill(id) { try { await api(`/bills/${id}/pay`, {method: 'POST', json: {method: $('#pm' + id).value}}); views.bills(); } catch (x) { alert(x.message); } }
+
+/* authority / admin */
+views.manage = async () => {
+  const rs = await api('/reports');
+  $('#view').innerHTML = `<h2>Manage reports</h2><p><a href="/api/export.csv?token=${TOKEN}">⬇ Export CSV</a></p>` + rs.map(r => `<div class="card">${r.photo ? `<img src="${r.photo}">` : ''}<div>
+    <b>#${r.id} ${esc(r.category)}</b> ${chip(r.status)}${r.dup_count ? ` <span class="chip">${r.dup_count} merged</span>` : ''}
+    <p>${esc(r.description)}</p><select id="st${r.id}">${['Reported', 'Verified', 'In Progress', 'Resolved'].map(s => `<option ${s === r.status ? 'selected' : ''}>${s}</option>`).join('')}</select>
+    <button onclick="setStatus(${r.id})">Update</button></div></div>`).join('');
+};
+async function setStatus(id) { try { await api(`/reports/${id}/status`, {method: 'PATCH', json: {status: $('#st' + id).value}}); views.manage(); } catch (x) { alert(x.message); } }
+views.dash = async () => {
+  const s = await api('/stats'), max = Math.max(1, ...Object.values(s.by_category));
+  $('#view').innerHTML = `<h2>Dashboard</h2><div class="tiles">
+    <div class="tile"><b>${s.total}</b>Issues</div><div class="tile"><b>${s.merged_duplicates}</b>Duplicates merged</div>
+    <div class="tile"><b>${s.by_status.Resolved}</b>Resolved</div><div class="tile"><b>${s.plumbers}</b>Plumbers</div>
+    <div class="tile"><b>${s.jobs_done}</b>Jobs done</div><div class="tile"><b>${money(s.collected)}</b>Collected of ${money(s.billed)}</div></div>
+    <h3>By status</h3>${Object.entries(s.by_status).map(([k, v]) => `<div>${k}: <b>${v}</b></div>`).join('')}
+    <h3>By category</h3>${Object.entries(s.by_category).map(([k, v]) => `<div>${k} (${v})<div class="bar" style="width:${v / max * 100}%"></div></div>`).join('')}
+    <h3>Recurring problem areas</h3>${s.hotspots.map(h => `<div>📍 <a target="_blank" href="https://www.google.com/maps?q=${h.lat},${h.lon}">${h.lat}, ${h.lon}</a> — ${h.count} report(s)</div>`).join('') || '<p>No data yet.</p>'}`;
+};
+views.users = async () => {
+  const us = await api('/users');
+  $('#view').innerHTML = `<h2>Users</h2><div class="form"><b>Create admin / authority account</b><form onsubmit="makeUser(event)">
+    <input id="un" type="text" placeholder="Name" required><input id="ue" type="email" placeholder="Email" required><input id="up" type="password" placeholder="Password" required>
+    <select id="ur"><option value="authority">Authority</option><option value="admin">Admin</option></select> <button>Create</button></form></div>` +
+    us.map(u => `<div class="card"><div><b>${esc(u.name)}</b> <span class="chip">${u.role}</span><br><small>${esc(u.email)} · ${esc(u.phone)} ${esc(u.area)}</small></div></div>`).join('');
+};
+async function makeUser(e) {
+  e.preventDefault();
+  try { await api('/users', {method: 'POST', json: {name: $('#un').value, email: $('#ue').value, password: $('#up').value, role: $('#ur').value}}); views.users(); }
+  catch (x) { alert(x.message); }
+}
+
+shell(); go('map');
+</script>
+</body>
+</html>
